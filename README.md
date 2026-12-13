@@ -2,29 +2,102 @@
 
 A trading bot I've been building for Hyperliquid perpetuals, using LightGBM, quantitative signals, and exchange-side protection.
 
-## December 2026 update
+## December 7–13, 2026 update
 
-When I put up the public README in April 2026, I had the basic loop in place. NeuroTrade could collect five-minute candles, train models, backtest a few modes, and send orders to Hyperliquid. I was still working out which signals held up live and what happened when a fill, a stop, or a reversal behaved differently from the replay.
+This week I moved the live bot and market scanner to an Ubuntu Server VM on Proxmox. I also tightened the handoff between the two processes, fixed the daily loss check to use realized exchange activity, and added a shadow test for a BTC volatility gate. The next build is a read-only web dashboard. The server gives it a place to read the same scan results, signals, order state, and fills that I currently check in separate windows.
 
-The newer working build has been called **NeuroTrade2** while I develop it. I plan to bring it forward under the **NeuroTrade** name. The code in this public repository is still the April snapshot. This update describes what I've built and tested since then.
+I develop the current trading engine under the name **NeuroTrade2** and plan to bring it forward under the **NeuroTrade** name. This public repository is the project overview and development record. The links at the end cover the earlier updates.
 
-## What changed in the newer build
+## How the system runs
 
-**Discovery can do the first pass for me.** I used to start with a list of markets. The scanner can now shortlist Hyperliquid movers and recently seen listings using volume and available candle history. I can rank by 24-hour movement or use closed candles to check the last hour. That is how a market I hadn't been following, like ZETA, can end up in a backtest. Live rotation compares challengers with the current market. If the current market still leads or ties, it stays. If another qualifies and leads, the bot queues the handoff and waits for the exchange to confirm the current position is flat and pending entries are clear. The scanner shows when it's waiting and starts a fresh search when a queued candidate expires.
+`run_all.py` finds markets, trains candidate models, and decides whether to propose a switch. `live.py` reads the active market and model, manages open positions, and decides whether a fresh signal can become an order. They run as separate processes on the VM.
 
-**I've fixed how the bot handles stops and repeat entries.** The working build supports native, reduce-only trailing stops on standard Hyperliquid perps, alongside a fixed backup stop. After a favorable move, it can tighten that backup and verify the replacement before canceling the prior stop. I also added a guard against re-entering a market on the same closed signal candle after a fill. Smart Flip waits for two closed candles with a qualifying opposite signal and verifies the old position is flat before trying the other side. Live stop fills can still slip past their trigger price.
+```mermaid
+flowchart TB
+    subgraph Research["run_all.py · Discover, train, and select"]
+        R1["Shortlist Hyperliquid movers and recent listings"] --> R2["Check volume and refresh closed five-minute candles"]
+        R2 --> R3["Train LightGBM candidates and replay held-out data"]
+        R3 --> R4{"Does a challenger qualify and outrank the active market?"}
+        R4 -->|Yes| R5["Queue the market and model"]
+        R4 -->|No| R1
+    end
 
-**Training, replay, and live use the same five-minute candle interval.** Scalp, normal, swing, and hype train different models with label windows of 40, 60, 80, and 120 minutes. They also use different initial stop and target settings. I can replay LightGBM alone, add the candle-based quant filters, or compare trend continuation and range reversal on the same saved candidate. The replay uses estimated fees and fixed exits. Live adds the order book and has its own execution and exit behavior.
+    subgraph Trading["live.py · Trade and manage risk"]
+        L1["Reconcile exchange positions and orders"] --> L2{"Queued switch?"}
+        L2 -->|Flat and clear| L3["Install the selected model and switch markets"]
+        L2 -->|Position or pending entry| L4["Manage exits and wait"]
+        L2 -->|No switch queued| L5["Score the active market from the latest closed candle"]
+        L3 --> L5
+        L5 --> L6{"Directional signal and entry checks pass?"}
+        L6 -->|Yes| L7["Submit the entry and protect the fill"]
+        L6 -->|Hold or blocked| L8["Log the decision"]
+        L7 --> L8
+        L8 --> L1
+        L4 --> L1
+    end
 
-## How I read confidence now
+    R5 --> L2
+```
 
-A high score can be a strong **HOLD**. I used to see numbers that made different problems look alike. The reports now separate the model's HOLD, LONG, and SHORT scores, the signals that clear the entry checks, and average confidence on trades that actually execute. A missing live model shows an unavailable signal, and a replay with no fills shows average trade confidence as **n/a**.
+In one-hour scan mode, the recent move determines which markets move up the shortlist. The scanner judges the candidates on a longer, chronological replay. A candidate needs at least five replay trades, positive modeled returns after fees, and a macro F1 score above a simple majority-class baseline. If a batch produces no better eligible candidate, the current market stays selected and discovery continues.
 
-For selection I look at the held-out replay, including the trade count, net return after estimated fees, and macro F1 against a majority-class baseline. This gives me a way to ask whether the model adds anything and whether the setups that actually traded held up after costs.
+### The main parts today
 
-## What the trade history shows
+| Part | What it does |
+|---|---|
+| Market data | Hyperliquid perpetuals supply closed five-minute candles and volume. Live decisions also use quotes, order book data, and the exchange's position and order state. |
+| Discovery and replay | `run_all.py` and `tools/research_models.py` shortlist markets, train LightGBM on CPU, and use held-out candles to replay entries and fixed exits with estimated fees. |
+| Trading signals | `core/unified_signal.py` combines the model's **LONG**, **SHORT**, or **HOLD** with quantitative checks such as trend, momentum, VWAP, and order flow. A high confidence score can be a strong **HOLD**. The live loop polls about every 15 seconds and uses closed five-minute candles for signals. |
+| Execution | `exchange/trade_manager.py` checks buying power and uses immediate-or-cancel limit orders with bounded entry slippage, or post-only orders for configured markets. It reconciles the position using exchange-reported fills. |
+| Risk and state | `risk/account_manager.py`, the live loop, and the trade manager apply account limits, track positions, and verify protection and order state on Hyperliquid. |
+| Records and research | Scan and replay reports, the live log, exchange fill exports, and a local SQLite BTC shadow journal provide the inputs for reviewing decisions and building the dashboard. |
 
-The export contains **195 fills across seven markets** in two sampled periods. The figures below sum the exported P&L field across both open and close rows, which already reflects the recorded fill fees. A close row is a fill, so multiple close fills can belong to one position.
+The model has four modes. Each uses five-minute candles with a different training label window and initial stop and target settings.
+
+| Mode | Label window |
+|---|---:|
+| Scalp | 40 minutes |
+| Normal | 60 minutes |
+| Swing | 80 minutes |
+| Hype | 120 minutes |
+
+## My risk system
+
+- **Before an entry.** The bot checks the signal against recent price direction and trade sanity checks, then verifies leverage, buying power, and proposed exposure. Cooldowns, consecutive-loss controls, and one filled entry per closed signal candle help prevent repeat orders.
+- **At the account level.** The daily loss limit uses realized P&L for standard Hyperliquid perpetuals since the machine's midnight. Fill fees and funding count toward the limit. The current defaults set the daily entry cutoff at 5% of account equity and check total position notional plus the proposed order against 200% of equity. Reaching the daily limit or losing access to the day's P&L pauses new entries.
+- **After a fill.** The bot puts the fixed stop on Hyperliquid first, then places the take-profit order. If it cannot confirm the initial stop, it attempts an emergency close. For supported perps, native reduce-only trailing can run alongside the backup stop. The bot verifies a replacement before canceling the prior stop. Actual stop fills can slip past the trigger price.
+- **When changing direction or market.** Smart Flip requires qualifying opposite signals on two closed candles and confirmation that the old position is flat. Market rotation waits for the current positions and pending entry orders to clear. While waiting, the live loop keeps managing exits. It also checks exchange state during startup and at intervals, and pauses automated trading on positions it cannot safely attribute to the bot.
+
+## What improved this week
+
+| Change | What it improved |
+|---|---|
+| **Moved to a Linux VM** | The live process and scanner now run on Ubuntu Server LTS under Proxmox, with CPU-based LightGBM. I connect from Windows over SSH and can edit the project with VS Code Remote SSH. The VM holds the models, logs, and journals in one place for the dashboard to read. |
+| **Fixed startup on Python 3.10** | Pinned a compatible NumPy version for the indicator library and added the missing Matplotlib dependency to the Conda environment. I verified the bot reached startup on the VM. |
+| **Improved discovery and rotation** | Added the one-hour shortlist, compared challengers with the active market, and gave queued switches priority before another entry. The scanner keeps scouting while a handoff waits and starts training again promptly when it clears or expires. One overnight run logged six live market switches. |
+| **Recovered from temporary failures** | Fixed a traceback after protected fills, restored live logging, and added retries for recoverable exchange errors. Incomplete replay batches are held back from publishing a new selection. |
+| **Fixed the daily loss check** | The account risk system now uses exchange fills and funding to calculate the realized daily result, including across restarts. A failed history check blocks new entries. |
+| **Added the BTC calm shadow test** | A background recorder saves the volatility of the last 60 completed one-minute BTC returns. The report applies the 6.7 basis-point threshold to actual entry times and compares after-fee results with keeping the same number of trades at random. The CSV report uses Hyperliquid's already-net P&L so it counts fees once. |
+
+On an initial sample of 71 closed positions with matching BTC data, the 6.7 bps cutoff kept 26 trades and performed about the same as random picks matched by market and day. A looser 10 bps cutoff kept 55 trades and had the strongest net result among the cutoffs I tried on that sample. That's an exploratory result. The next comparison uses fresh fills, with the BTC recorder in shadow mode.
+
+## Next up · The frontend
+
+The first dashboard will be a read-only web app running alongside the bot on the VM. I'll open it in a browser from Windows. It will bring together the views I currently check in the scanner terminal, the live terminal, and Hyperliquid.
+
+| View | What I want to see |
+|---|---|
+| **Server and bot status** | Whether the scanner and live process are running, when each last updated, and recent errors. |
+| **Market scanner** | One-hour movers, the shortlist, held-out replay results after estimated fees, and why each candidate qualified or was skipped. |
+| **Live decisions** | The active market and mode, the latest LONG, SHORT, or HOLD, the confidence and skip reason, and the status of any queued switch. |
+| **Positions and risk** | Exchange-confirmed positions, protective orders, fills, exposure, realized daily P&L, and any active risk limits. |
+| **Shadow research** | The BTC volatility reading at each entry, which trades each threshold would skip, and the after-fee comparison with the same trade count. |
+
+I’ll start with a small read-only data service on the VM and build the dashboard around those views. I also want to set up managed services for startup and recovery, then continue the fresh-fill gate comparison and test whether 15- and 30-minute context improves the five-minute entries.
+
+## Earlier updates and trade history
+
+The Dec. 7 update includes a summary of 195 fills across seven markets. It covers two sampled periods with different markets and position sizes. The figures sum the export's P&L field across entries and exits, including fill fees. Multiple close fills can belong to one position.
 
 | Export sample | Fill rows | Close rows | Net P&L (USDC) |
 |---|---:|---:|---:|
@@ -33,155 +106,4 @@ The export contains **195 fills across seven markets** in two sampled periods. T
 | ZETA within the 2026 sample | 40 | 20 | +1.1363 |
 | Full export | 195 | 97 | −0.1063 |
 
-The newer sample is encouraging. ZETA contributed most of the gains in that period, and I still had losses elsewhere. The two periods cover different markets and sizes, so I’m treating the export as a development record. [Download the trade-history summary CSV](docs/trade-history-summary.csv)
-
-## What I'm testing next
-
-I'm focusing on which signals make sense in a clean trend, which ones work around a range, and how much fees, spread, and stop slippage change the result. I want to keep comparing ML-only and quant-assisted entries on data the model hasn't seen. I’d also like to test 15- and 30-minute context alongside the five-minute entries.
-
-For a front end, I'd start with a read-only dashboard where I can see trending candidates, why a signal passed or was skipped, the active market and queued switch, and the exchange's actual protective orders and fills. That's the information I currently check across the scanner terminal, the live terminal, and Hyperliquid.
-
-<details>
-<summary>April 2026 README, architecture, and setup for this snapshot</summary>
-
-# NeuroTrade - This is the older version. New one to follow later.
-
-An algorithmic trading bot for Hyperliquid DEX using machine learning, quantitative filters, and adaptive risk management.
-
-## Overview
-
-NeuroTrade is a full-stack crypto trading system that combines ML signal generation with multi-layer quantitative validation to trade perpetual futures on Hyperliquid. It runs on 5-minute candles, supports multiple trading modes, and includes a complete pipeline from data collection through live execution.
-
-## Architecture
-
-```
-run_all.py          ← Full pipeline runner
-├── tools/generate_training_data.py   ← Fetch & label OHLCV data
-├── tools/trainer.py                  ← Train LightGBM models
-├── sim/run_backtest.py               ← Backtest with realistic simulation
-├── tools/plot_signals.py             ← Visualize signals
-└── tools/select_best_models.py       ← Select top 2 models for live trading
-
-live.py             ← Live trading loop
-├── core/unified_signal.py            ← ML + quant signal pipeline
-├── exchange/trade_manager.py         ← Order execution with IOC ladder
-├── exchange/hyperliquid_api.py       ← Market data & position queries
-├── risk/account_manager.py           ← Account-level risk controls
-└── core/position_manager.py          ← Position state tracking
-```
-
-## Trading Modes
-
-| Mode | Timeframe | Use Case |
-|------|-----------|----------|
-| scalp | ~30 min forward | Fast moves, tight stops |
-| normal | ~50 min forward | Standard conditions |
-| swing | ~80 min forward | Trending markets |
-| hype | ~2 hours forward | High volatility events |
-
-## Signal Pipeline
-
-1. **ML Model** — LightGBM trained on 60 features, outputs LONG/SHORT/HOLD with confidence
-2. **Quant Filters** — Trend, momentum, entropy, VWAP, orderflow, EMA/RSI confirmation
-3. **Advanced Quant** — Hurst exponent, Market Efficiency Ratio, Z-score, CVD, volume profile
-4. **Signal Override** — Quant can override ML in strongly trending/diverging conditions
-5. **Entry Validator** — Blocks entries on adverse momentum or extreme volatility
-
-## Key Features
-
-- **IOC order ladder** — Progressive slippage (0.15% → 0.3% → 0.5%) for reliable fills
-- **Trailing stops** — High watermark based, debounced to prevent over-updating
-- **Smart flip** — Position reversal logic with profit/loss-aware confirmation
-- **Orphan detection** — Reconciles exchange positions vs tracked state every 60s
-- **Anti-churn** — Symbol-specific cooldowns, consecutive loss tracking, circuit breaker
-- **ATR-based TP/SL** — Dynamic levels scaled to current volatility per mode
-
-## Setup
-
-### Requirements
-
-```bash
-pip install -r requirements.txt
-```
-
-### Configuration
-
-1. Copy your wallet credentials to `dontshareconfig.py`:
-```python
-AGENT_WALLET_PRIVATE_KEY = "0x..."
-MAIN_WALLET_PUBLIC_ADDRESS = "0x..."
-```
-
-2. Set your trading symbols (examples below) in `config/user_settings.py`:
-```python
-DEFAULT_SYMBOLS = ["BTC", "ETH", "HYPE"]
-```
-
-3. Adjust position sizing:
-```python
-TRADE_AMOUNT_USD = 15.0
-LEVERAGE = 2
-```
-
-### Running the Pipeline
-
-```bash
-# Full pipeline (generates data, trains models, backtests, selects best)
-python run_all.py --mode recommended
-
-# Fast mode (skips feature selection, ~5 min)
-python run_all.py --mode fast
-
-# Full ensemble mode (~45 min)
-python run_all.py --mode full
-```
-
-### Live Trading
-
-```bash
-python live.py
-```
-
-## Risk Management
-
-- **Per-trade risk** — Max 5% of account per trade (configurable)
-- **Daily loss limit** — Bot stops if daily drawdown exceeds threshold
-- **Consecutive loss circuit breaker** — Pauses trading after N losses
-- **Max exposure** — Hard cap on total notional exposure
-- **Emergency stop** — Set `EMERGENCY_STOP = True` in user_settings to halt immediately
-
-## File Structure
-
-```
-config/         Trading configuration and symbol settings
-core/           Signal generation, ML inference, position management
-exchange/       Hyperliquid API, order execution, metadata
-quant/          Quantitative filters and signal aggregation
-risk/           Position sizing, account risk management
-sim/            Backtesting engine and portfolio simulation
-strategies/     Pattern detection, regime classification
-tools/          Data generation, model training, visualization
-utils/          Helpers, logging, indicators
-live.py         Main live trading entry point
-run_all.py      Full pipeline runner
-```
-
-## Backtesting
-
-The backtest engine simulates realistic execution:
-- Entry on open of next bar (no lookahead)
-- ATR-based TP/SL matching live system
-- Sanity checks (RSI, VWAP, R:R ratio)
-- Cooldown periods between trades
-- Results saved to `journals/backtest_summary.csv`
-
-Best performing symbol/mode combinations are automatically selected and saved to `config/live_universe.json` for live trading.
-
-## Notes
-
-- Designed for Hyperliquid mainnet perpetuals
-- Requires an agent wallet configured in Hyperliquid for API trading
-- `dontshareconfig.py` is gitignored — never commit private keys
-- All position state persists in `live_positions.json`
-
-</details>
+[Dec. 7 development update](https://github.com/newfiechic/NeuroTrade/blob/0c560837ebd3f9ff2d529e558d07cb0cf08d7ab1/README.md) · [Trade-history summary CSV](docs/trade-history-summary.csv) · [April 2026 project overview](https://github.com/newfiechic/NeuroTrade/blob/3c2a49ac7e61e50ce6f05570819226a1b1667d43/README.md)
