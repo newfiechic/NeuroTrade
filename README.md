@@ -4,7 +4,7 @@ A trading bot I've been building for Hyperliquid perpetuals, using LightGBM, qua
 
 ## December 7–13, 2026 update
 
-This week I moved the live bot and market scanner to an Ubuntu Server VM on Proxmox. I also tightened the handoff between the two processes, fixed the daily loss check to use realized exchange activity, and added a shadow test for a BTC volatility gate. The next build is a read-only web dashboard. The server gives it a place to read the same scan results, signals, order state, and fills that I currently check in separate windows.
+This week I moved the live bot and market scanner to an Ubuntu Server VM on Proxmox. I also tightened the handoff between the two processes, made the realized daily loss cutoff opt-in, and added a shadow test for BTC volatility gates. The next build is a read-only web dashboard. The server gives it a place to read the same scan results, signals, order state, and fills that I currently check in separate windows.
 
 I develop the current trading engine under the name **NeuroTrade2** and plan to bring it forward under the **NeuroTrade** name. This public repository is the project overview and development record. The links at the end cover the earlier updates.
 
@@ -64,7 +64,7 @@ The model has four modes. Each uses five-minute candles with a different trainin
 ## My risk system
 
 - **Before an entry.** The bot checks the signal against recent price direction and trade sanity checks, then verifies leverage, buying power, and proposed exposure. Cooldowns, consecutive-loss controls, and one filled entry per closed signal candle help prevent repeat orders.
-- **At the account level.** The daily loss limit uses realized P&L for standard Hyperliquid perpetuals since the machine's midnight. Fill fees and funding count toward the limit. The current defaults set the daily entry cutoff at 5% of account equity and check total position notional plus the proposed order against 200% of equity. Reaching the daily limit or losing access to the day's P&L pauses new entries.
+- **At the account level.** The bot checks total position notional plus the proposed order against the configured exposure limit, which defaults to 200% of equity. The daily loss entry cutoff is opt-in. When enabled, it uses realized P&L for standard Hyperliquid perpetuals since the machine's midnight, including fill fees and funding.
 - **After a fill.** The bot puts the fixed stop on Hyperliquid first, then places the take-profit order. If it cannot confirm the initial stop, it attempts an emergency close. For supported perps, native reduce-only trailing can run alongside the backup stop. The bot verifies a replacement before canceling the prior stop. Actual stop fills can slip past the trigger price.
 - **When changing direction or market.** Smart Flip requires qualifying opposite signals on two closed candles and confirmation that the old position is flat. Market rotation waits for the current positions and pending entry orders to clear. While waiting, the live loop keeps managing exits. It also checks exchange state during startup and at intervals, and pauses automated trading on positions it cannot safely attribute to the bot.
 
@@ -76,8 +76,8 @@ The model has four modes. Each uses five-minute candles with a different trainin
 | **Fixed startup on Python 3.10** | Pinned a compatible NumPy version for the indicator library and added the missing Matplotlib dependency to the Conda environment. I verified the bot reached startup on the VM. |
 | **Improved discovery and rotation** | Added the one-hour shortlist, compared challengers with the active market, and gave queued switches priority before another entry. The scanner keeps scouting while a handoff waits and starts training again promptly when it clears or expires. One overnight run logged six live market switches. |
 | **Recovered from temporary failures** | Fixed a traceback after protected fills, restored live logging, and added retries for recoverable exchange errors. Incomplete replay batches are held back from publishing a new selection. |
-| **Fixed the daily loss check** | The account risk system now uses exchange fills and funding to calculate the realized daily result, including across restarts. A failed history check blocks new entries. |
-| **Added the BTC calm shadow test** | A background recorder saves the volatility of the last 60 completed one-minute BTC returns. The report applies the 6.7 basis-point threshold to actual entry times and compares after-fee results with keeping the same number of trades at random. The CSV report uses Hyperliquid's already-net P&L so it counts fees once. |
+| **Made the daily loss cutoff opt-in** | When enabled, the check reads exchange fills and funding, including across restarts. It pauses new entries if the account reaches the limit or the exchange history is unavailable. |
+| **Added the BTC calm shadow test** | A background recorder saves the volatility of the last 60 completed one-minute BTC returns. The report compares 6.7 and 10 basis-point thresholds at the same entry times and shows the after-fee results against keeping the same number of trades at random. The CSV report uses Hyperliquid's already-net P&L so it counts fees once. |
 
 On an initial sample of 71 closed positions with matching BTC data, the 6.7 bps cutoff kept 26 trades and performed about the same as random picks matched by market and day. A looser 10 bps cutoff kept 55 trades and had the strongest net result among the cutoffs I tried on that sample. That's an exploratory result. The next comparison uses fresh fills, with the BTC recorder in shadow mode.
 
